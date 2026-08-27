@@ -4315,14 +4315,15 @@ test "renderer scales kitty transmission alpha by placement opacity" {
     try std.testing.expectEqual(@as(u8, 50), transmitted[2]);
     try std.testing.expect(@abs(@as(i16, transmitted[3]) - 128) <= 1);
 
-    // Opacity changes retransmit under the same kitty id: delete then new data.
+    // Opacity changes replace the data under the same kitty id without first
+    // exposing the terminal background.
     next = test_renderer.renderer.getNextBuffer();
     try next.pushOpacity(0.25);
     try std.testing.expect(try next.drawImage(value, value_handle, 0, 0, 1, 1, 0, 0, 0, 0, 1, 1, .auto));
     next.popOpacity();
     try std.testing.expectEqual(renderer.RenderStatus.rendered, test_renderer.renderer.render(false));
     const second = test_renderer.memory.lastWrite();
-    try std.testing.expect(std.mem.find(u8, second, "a=d,d=I") != null);
+    try std.testing.expect(std.mem.find(u8, second, "a=d,d=I") == null);
     const second_start = std.mem.find(u8, second, "\x1b_Ga=t").?;
     const second_end = std.mem.findPos(u8, second, second_start, "\x1b\\").? + 2;
     const retransmitted = try terminal_image_test.decodeKittyChunks(second[second_start..second_end]);
@@ -4466,6 +4467,7 @@ test "renderer leaves clean text alone when graphics content changes" {
     try std.testing.expectEqual(renderer.RenderStatus.rendered, test_renderer.renderer.render(false));
     const output = test_renderer.memory.lastWrite();
     try std.testing.expect(std.mem.find(u8, output, "\x1b_Ga=t") != null);
+    try std.testing.expect(std.mem.find(u8, output, "a=d,d=I") == null);
     try std.testing.expect(std.mem.find(u8, output, "HELLO") == null);
     try std.testing.expect(std.mem.find(u8, output, " ") == null);
 }
@@ -4548,7 +4550,7 @@ test "renderer downscales large kitty stills to their placement pixel size" {
     try std.testing.expect(try next.drawImage(value, value_handle, 0, 0, 2, 2, 20, 20, 0, 0, 64, 64, .auto));
     try std.testing.expectEqual(renderer.RenderStatus.rendered, test_renderer.renderer.render(false));
     const second = test_renderer.memory.lastWrite();
-    try std.testing.expect(std.mem.find(u8, second, "a=d,d=I") != null);
+    try std.testing.expect(std.mem.find(u8, second, "a=d,d=I") == null);
     try std.testing.expect(std.mem.find(u8, second, "a=t,f=24,s=20,v=20") != null);
 }
 
