@@ -2064,8 +2064,7 @@ pub const CliRenderer = struct {
             if (current.protocol != .kitty) continue;
             const placement_found = if (current.placement_id > 0 and current.placement_id <= next.len) blk: {
                 const placement = next[current.placement_id - 1];
-                break :blk placement.placement_id == current.placement_id and placement.image_handle == current.image_handle and
-                    self.nextPlacementProtocol(placement) == .kitty;
+                break :blk placement.placement_id == current.placement_id and self.nextPlacementProtocol(placement) == .kitty;
             } else false;
             if (!placement_found) try terminal_image.writeKittyDelete(
                 writer,
@@ -2078,7 +2077,7 @@ pub const CliRenderer = struct {
         for (next) |placement| {
             if (self.nextPlacementProtocol(placement) != .kitty) continue;
             const previous = if (self.currentImageForPlacement(placement.placement_id)) |current|
-                if (current.protocol == .kitty and current.image_handle == placement.image_handle) current else null
+                if (current.protocol == .kitty) current else null
             else
                 null;
             const image_id = self.kittyImageId(placement.placement_id);
@@ -2092,11 +2091,10 @@ pub const CliRenderer = struct {
                 );
                 const source_changed = committed.source_x != placement.source_x or committed.source_y != placement.source_y or
                     committed.source_width != placement.source_width or committed.source_height != placement.source_height;
-                break :blk committed.opacity != placement.opacity or previous_downscaled != downscaled or
+                break :blk committed.image_handle != placement.image_handle or committed.opacity != placement.opacity or previous_downscaled != downscaled or
                     (downscaled and (source_changed or committed.pixel_width != placement.pixel_width or committed.pixel_height != placement.pixel_height));
             } else false;
             if (previous == null or retransmit) {
-                if (retransmit) try terminal_image.writeKittyDelete(writer, image_id, null, true, tmux);
                 const transmit = try self.kittyPlacementTransmit(placement, .escape);
                 defer if (transmit.owned) transmit.image.deinit();
                 try terminal_image.writeKittyTransmit(writer, transmit.image, image_id, tmux);
