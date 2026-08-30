@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const atomic = std.atomic;
 const assert = std.debug.assert;
 const ansi = @import("ansi.zig");
+const kitty_shared_memory = @import("kitty-shared-memory.zig");
 const utf8 = @import("utf8.zig");
 
 const WidthMethod = utf8.WidthMethod;
@@ -74,6 +75,7 @@ pub const Osc52Support = enum(u8) {
 };
 
 const NOTIFICATION_QUERY_ID = "opentui-notifications";
+pub const kitty_shared_memory_probe_id = 31338;
 pub const SCREEN_PASSTHROUGH_CHUNK_SIZE = 252;
 pub const CLIPBOARD_PAYLOAD_SIZE_MAX = std.math.maxInt(u32);
 const OSC52_FRAMING_SIZE = "\x1b]52;c;".len + "\x1b\\".len;
@@ -195,6 +197,9 @@ state: struct {
 } = .{},
 
 term_info: TerminalInfo = .{},
+kitty_shared_memory_ring: kitty_shared_memory.Ring = .{},
+kitty_shared_memory_probe: ?kitty_shared_memory.Object = null,
+kitty_shared_memory_status: enum { unknown, probing, supported, unsupported } = .unknown,
 notification_protocol: NotificationProtocol = .none,
 notification_protocol_authoritative: bool = false,
 notification_protocol_source: NotificationProtocolSource = .none,
@@ -203,6 +208,7 @@ notification_id_counter: u64 = 0,
 pub fn init(opts: Options) Terminal {
     var term: Terminal = .{
         .opts = opts,
+        .kitty_shared_memory_ring = .init(),
     };
 
     term.checkEnvironmentOverrides();
@@ -210,6 +216,8 @@ pub fn init(opts: Options) Terminal {
 }
 
 pub fn deinit(self: *Terminal) void {
+    if (self.kitty_shared_memory_probe) |*probe| probe.unlink();
+    self.kitty_shared_memory_ring.deinit();
     if (self.host_env_map) |*env_map| {
         env_map.deinit();
         self.host_env_map = null;
@@ -394,7 +402,63 @@ pub fn sendPendingQueries(self: *Terminal, tty: anytype) !bool {
         self.sixel_query_pending = false;
     }
 
+    if (try self.probeKittySharedMemory(tty)) sent = true;
+
     return sent;
+}
+
+fn probeKittySharedMemory(self: *Terminal, tty: anytype) !bool {
+    if (comptime builtin.os.tag != .macos) return false;
+    if (!self.graphics_enabled or !self.caps.kitty_graphics) return false;
+    if (self.kitty_shared_memory_status != .unknown or self.multiplexer != .none) return false;
+    if (self.opts.env_map) |env_map| {
+        const excluded = [_][]const u8{
+            "SSH_CONNECTION",
+            "SSH_CLIENT",
+            "SSH_TTY",
+            "MOSH_CONNECTION",
+            "TMUX",
+            "STY",
+            "ZELLIJ",
+            "ZELLIJ_SESSION_NAME",
+            "ZELLIJ_PANE_ID",
+        };
+        for (excluded) |key| if (env_map.get(key) != null) return false;
+    }
+
+    const pixel = [_]u8{ 0, 0, 0, 255 };
+    var object = self.kitty_shared_memory_ring.create(&pixel) orelse {
+        if (self.kitty_shared_memory_ring.isDisabled()) {
+            self.kitty_shared_memory_status = .unsupported;
+        }
+        return false;
+    };
+    errdefer object.unlink();
+    try kitty_shared_memory.writeCommand(tty, &object, .{
+        .action = .query,
+        .format = 32,
+        .width = 1,
+        .height = 1,
+        .size = pixel.len,
+        .id = kitty_shared_memory_probe_id,
+        .quiet = false,
+    });
+    self.kitty_shared_memory_probe = object;
+    self.kitty_shared_memory_status = .probing;
+    return true;
+}
+
+fn finishKittySharedMemoryProbe(self: *Terminal, supported: bool) void {
+    if (self.kitty_shared_memory_status != .probing) return;
+    if (self.kitty_shared_memory_probe) |*probe| probe.unlink();
+    self.kitty_shared_memory_probe = null;
+    self.kitty_shared_memory_status = if (supported) .supported else .unsupported;
+}
+
+pub fn kittySharedMemoryRing(self: *Terminal) ?*kitty_shared_memory.Ring {
+    if (self.kitty_shared_memory_status != .supported) return null;
+    if (self.kitty_shared_memory_ring.isDisabled()) return null;
+    return &self.kitty_shared_memory_ring;
 }
 
 pub fn enableDetectedFeatures(self: *Terminal, tty: anytype, use_kitty_keyboard: bool) !void {
@@ -406,6 +470,11 @@ pub fn enableDetectedFeatures(self: *Terminal, tty: anytype, use_kitty_keyboard:
     }
 
     self.checkEnvironmentOverrides();
+
+    // Mouse tracking is commonly enabled before the asynchronous DECRPM
+    // response arrives. Reconcile that already-active session as soon as
+    // mode 1016 support changes.
+    try self.setPixelMouseMode(tty, self.supportsPixelMouse());
 
     if (!self.state.modify_other_keys and !self.state.kitty_keyboard) {
         try self.setModifyOtherKeys(tty, true);
@@ -945,14 +1014,36 @@ fn isRemoteSessionEnv(env_map: *const std.process.Environ.Map) bool {
 }
 
 fn writeMouseDisableSequences(tty: anytype) !void {
+    try tty.writeAll(ansi.ANSI.disableSGRPixelMouseMode);
     try tty.writeAll(ansi.ANSI.disableAnyEventTracking);
     try tty.writeAll(ansi.ANSI.disableButtonEventTracking);
     try tty.writeAll(ansi.ANSI.disableMouseTracking);
     try tty.writeAll(ansi.ANSI.disableSGRMouseMode);
 }
 
-// TODO: Allow pixel mouse mode to be enabled,
-// currently does not make sense and is not supported by higher levels
+fn setPixelMouseMode(self: *Terminal, tty: anytype, enable: bool) !void {
+    if (enable) {
+        if (self.state.pixel_mouse or !self.state.mouse or !self.supportsPixelMouse()) return;
+        // Arm cleanup even when the terminal write fails partway through.
+        self.state.pixel_mouse = true;
+        try tty.writeAll(ansi.ANSI.enableSGRPixelMouseMode);
+        // SGR-cell and SGR-pixel reports have identical framing. The reply is
+        // a byte-stream fence that lets the higher-level parser change units
+        // only after the terminal has processed the mode transition.
+        try tty.writeAll(ansi.ANSI.decrqmSgrPixels);
+    } else {
+        if (!self.state.pixel_mouse) return;
+        self.state.pixel_mouse = false;
+        try tty.writeAll(ansi.ANSI.disableSGRPixelMouseMode);
+        if (self.state.mouse) {
+            // Ghostty changes the mouse format to X10 when 1016 is reset.
+            // Restore SGR-cell reports before fencing the transition.
+            try tty.writeAll(ansi.ANSI.enableSGRMouseMode);
+            try tty.writeAll(ansi.ANSI.decrqmSgrPixels);
+        }
+    }
+}
+
 pub fn setMouseMode(self: *Terminal, tty: anytype, enable: bool, enable_movement: bool) !void {
     if (enable) {
         if (self.state.mouse and self.state.mouse_movement == enable_movement) return;
@@ -978,6 +1069,7 @@ pub fn setMouseMode(self: *Terminal, tty: anytype, enable: bool, enable_movement
             try tty.writeAll(ansi.ANSI.enableAnyEventTracking);
         }
         try tty.writeAll(ansi.ANSI.enableSGRMouseMode);
+        try self.setPixelMouseMode(tty, self.supportsPixelMouse());
     } else {
         self.state.mouse = false;
         self.state.pixel_mouse = false;
@@ -1068,6 +1160,10 @@ pub fn restoreTerminalModes(self: *Terminal, tty: anytype) !void {
             try tty.writeAll(ansi.ANSI.enableAnyEventTracking);
         }
         try tty.writeAll(ansi.ANSI.enableSGRMouseMode);
+        if (self.state.pixel_mouse) {
+            try tty.writeAll(ansi.ANSI.enableSGRPixelMouseMode);
+            try tty.writeAll(ansi.ANSI.decrqmSgrPixels);
+        }
     }
 
     // Re-enable focus tracking if active
@@ -1108,12 +1204,27 @@ fn parseKittyGraphicsResponse(self: *Terminal, response: []const u8) void {
         const end = std.mem.findPos(u8, response, start + 3, "\x1b\\") orelse return;
         const frame = response[start + 3 .. end];
         const control_end = std.mem.findScalar(u8, frame, ';') orelse frame.len;
+        const message = if (control_end < frame.len) frame[control_end + 1 ..] else "";
         var fields = std.mem.splitScalar(u8, frame[0..control_end], ',');
+        var direct_probe = false;
+        var shared_memory_probe = false;
         while (fields.next()) |field| {
             if (std.mem.eql(u8, field, "i=31337")) {
+                direct_probe = true;
+            } else if (std.mem.eql(u8, field, "i=31338")) {
+                shared_memory_probe = true;
+            }
+        }
+        if (direct_probe) {
+            self.kitty_graphics_queried = true;
+            self.caps.kitty_graphics = true;
+        }
+        if (shared_memory_probe) {
+            const supported = std.mem.eql(u8, message, "OK");
+            self.finishKittySharedMemoryProbe(supported);
+            if (supported) {
                 self.kitty_graphics_queried = true;
                 self.caps.kitty_graphics = true;
-                return;
             }
         }
         offset = end + 2;
@@ -1253,8 +1364,15 @@ pub fn processCapabilityResponse(self: *Terminal, response: []const u8) void {
     self.parseSixelDeviceAttributes(response);
 
     // DECRPM responses
-    if (std.mem.find(u8, response, "1016;2$y")) |_| {
+    if (std.mem.find(u8, response, "1016;1$y") != null or
+        std.mem.find(u8, response, "1016;2$y") != null or
+        std.mem.find(u8, response, "1016;3$y") != null)
+    {
         self.caps.sgr_pixels = true;
+    } else if (std.mem.find(u8, response, "1016;0$y") != null or
+        std.mem.find(u8, response, "1016;4$y") != null)
+    {
+        self.caps.sgr_pixels = false;
     }
     if (std.mem.find(u8, response, "2027;2$y")) |_| {
         self.caps.unicode = .unicode;
@@ -1431,7 +1549,16 @@ fn isHyperlinkTerm(value: []const u8) bool {
 }
 
 pub fn getCapabilities(self: *Terminal) Capabilities {
-    return self.caps;
+    var caps = self.caps;
+    // Multiplexers may relay the outer terminal's DECRPM reply while
+    // translating its mouse stream back to cell coordinates. Expose only the
+    // capability that higher layers can safely consume end to end.
+    caps.sgr_pixels = self.supportsPixelMouse();
+    return caps;
+}
+
+fn supportsPixelMouse(self: *const Terminal) bool {
+    return self.caps.sgr_pixels and self.multiplexer == .none;
 }
 
 pub fn setMousePointerStyle(self: *Terminal, style: MousePointerStyle) void {

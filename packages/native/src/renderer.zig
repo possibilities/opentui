@@ -1428,22 +1428,24 @@ pub const CliRenderer = struct {
     ) !void {
         const transmit = try self.kittyPlacementTransmit(placement, .pixels);
         defer if (transmit.owned) transmit.image.deinit();
-        // Scrollback has no retained source to retry after a failed file upload.
-        // Keep it self-contained; compression still applies when explicitly requested.
-        self.kittyTransport.effective = try terminal_image.writeKittyTransmitEncoded(
-            self.allocator,
-            writer,
-            transmit.image,
-            image_id,
-            self.terminal.isInTmux(),
-            self.kittyTransport.mode == .zlib,
-        );
-        self.kittyTransport.fallback = if (self.kittyTransport.mode == .file)
-            .unavailable
-        else if (self.kittyTransport.mode == .zlib and self.kittyTransport.effective == .raw)
-            .compression
-        else
-            .none;
+        if (!try self.writeKittySharedMemoryTransmit(writer, transmit.image, image_id)) {
+            // Scrollback has no retained source to retry after a failed file upload.
+            // Keep it self-contained; compression still applies when explicitly requested.
+            self.kittyTransport.effective = try terminal_image.writeKittyTransmitEncoded(
+                self.allocator,
+                writer,
+                transmit.image,
+                image_id,
+                self.terminal.isInTmux(),
+                self.kittyTransport.mode == .zlib,
+            );
+            self.kittyTransport.fallback = if (self.kittyTransport.mode == .file)
+                .unavailable
+            else if (self.kittyTransport.mode == .zlib and self.kittyTransport.effective == .raw)
+                .compression
+            else
+                .none;
+        }
         try terminal_image.writeKittyPlacementAtCursor(
             writer,
             image_id,
@@ -2107,6 +2109,26 @@ pub const CliRenderer = struct {
         return .{ .image = opacity_image orelse source, .owned = opacity_image != null };
     }
 
+    fn writeKittySharedMemoryTransmit(
+        self: *CliRenderer,
+        writer: anytype,
+        image: *native_image.Image,
+        image_id: u32,
+    ) !bool {
+        if (self.kittyTransport.mode != .raw) return false;
+        const tmux = self.terminal.isInTmux();
+        if (!tmux) {
+            if (self.terminal.kittySharedMemoryRing()) |ring| {
+                if (try terminal_image.tryWriteKittyTransmitSharedMemory(writer, image, image_id, ring)) {
+                    self.kittyTransport.effective = .raw;
+                    self.kittyTransport.fallback = .none;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     fn writeKittyImages(self: *CliRenderer, writer: anytype, force_place: bool) !void {
         const tmux = self.terminal.isInTmux();
         const next = self.nextRenderBuffer.image_placements.items;
@@ -2147,8 +2169,10 @@ pub const CliRenderer = struct {
             if (previous == null or retransmit) {
                 const transmit = try self.kittyPlacementTransmit(placement, .escape);
                 defer if (transmit.owned) transmit.image.deinit();
-                const directory = if (self.kittyTransport.mode == .file) self.kittyTempDirectory() else "";
-                try self.kittyTransport.transmit(self.allocator, writer, transmit.image, image_id, tmux, directory);
+                if (!try self.writeKittySharedMemoryTransmit(writer, transmit.image, image_id)) {
+                    const directory = if (self.kittyTransport.mode == .file) self.kittyTempDirectory() else "";
+                    try self.kittyTransport.transmit(self.allocator, writer, transmit.image, image_id, tmux, directory);
+                }
             } else if (force_place or previous.?.x != placement.x or previous.?.y != placement.y or previous.?.width != placement.width or previous.?.height != placement.height or
                 previous.?.source_x != placement.source_x or previous.?.source_y != placement.source_y or previous.?.source_width != placement.source_width or
                 previous.?.source_height != placement.source_height)

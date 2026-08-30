@@ -4,6 +4,7 @@ const ansi = @import("../ansi.zig");
 const buffer = @import("../buffer.zig");
 const gp = @import("../grapheme.zig");
 const image = @import("../image.zig");
+const kitty_shared_memory = @import("../kitty-shared-memory.zig");
 const terminal_image = @import("../terminal-image.zig");
 
 pub const benchName = "Terminal Image";
@@ -190,6 +191,8 @@ fn appendKittyBenchmarks(
         "Kitty photo create+auto direct",
         "Kitty photo create+RGBA direct",
         "Kitty cover opacity preparation",
+        "Kitty Live View 1728x972 auto direct",
+        "Kitty Live View 1728x972 shared memory, no consumer",
     };
     var run_any = false;
     for (names) |name| run_any = run_any or bench_utils.matchesBenchFilter(name, bench_filter);
@@ -327,6 +330,72 @@ fn appendKittyBenchmarks(
         }
         if (checksum == 0) return error.InvalidKittyOpacityBenchmark;
         try appendResult(allocator, results, names[8], stats, null);
+    }
+
+    if (bench_utils.matchesBenchFilter(names[9], bench_filter) or
+        bench_utils.matchesBenchFilter(names[10], bench_filter))
+    {
+        const live_width = 1728;
+        const live_height = 972;
+        const live_pixels = try work_allocator.alloc(u8, live_width * live_height * 4);
+        defer work_allocator.free(live_pixels);
+        fillPixels(live_pixels, .{
+            .name = "",
+            .width = live_width,
+            .height = live_height,
+            .pattern = .photo,
+        });
+        const live_image = try image.createFromRgba(
+            work_allocator,
+            live_pixels,
+            live_width,
+            live_height,
+            live_width * 4,
+        );
+        defer live_image.deinit();
+
+        if (bench_utils.matchesBenchFilter(names[9], bench_filter)) {
+            var output: std.Io.Writer.Allocating = .init(work_allocator);
+            defer output.deinit();
+            try output.ensureTotalCapacity(live_pixels.len * 4 / 3 + 8192);
+            var stats: bench_utils.BenchStats = .{};
+            for (0..20) |_| {
+                output.clearRetainingCapacity();
+                const timer = bench_utils.BenchTimer.start(io);
+                try terminal_image.writeKittyTransmit(&output.writer, live_image, 7, false);
+                stats.record(timer.read());
+            }
+            const mem_stats: ?[]const bench_utils.MemStat = if (show_mem) blk: {
+                const values = try allocator.alloc(bench_utils.MemStat, 1);
+                values[0] = .{ .name = "Terminal payload", .bytes = output.written().len };
+                break :blk values;
+            } else null;
+            try appendResult(allocator, results, names[9], stats, mem_stats);
+        }
+
+        if (bench_utils.matchesBenchFilter(names[10], bench_filter)) {
+            var ring = kitty_shared_memory.Ring.init();
+            defer ring.deinit();
+            var output: std.Io.Writer.Allocating = .init(work_allocator);
+            defer output.deinit();
+            var stats: bench_utils.BenchStats = .{};
+            for (0..20) |_| {
+                output.clearRetainingCapacity();
+                const timer = bench_utils.BenchTimer.start(io);
+                if (!try terminal_image.tryWriteKittyTransmitSharedMemory(&output.writer, live_image, 7, &ring)) {
+                    return error.SharedMemoryBenchmarkUnavailable;
+                }
+                stats.record(timer.read());
+            }
+            if (ring.reclaims != 12) return error.UnexpectedSharedMemoryReclaimCount;
+            const mem_stats: ?[]const bench_utils.MemStat = if (show_mem) blk: {
+                const values = try allocator.alloc(bench_utils.MemStat, 2);
+                values[0] = .{ .name = "Terminal payload", .bytes = output.written().len };
+                values[1] = .{ .name = "Mapped RGBA", .bytes = live_pixels.len };
+                break :blk values;
+            } else null;
+            try appendResult(allocator, results, names[10], stats, mem_stats);
+        }
     }
 }
 

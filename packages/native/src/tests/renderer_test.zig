@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const io = std.testing.io;
 const renderer = @import("../renderer.zig");
 const text_buffer = @import("../text-buffer.zig");
@@ -126,6 +127,110 @@ test "renderer emits Kitty image once and leaves unchanged frame empty" {
     try std.testing.expectEqual(@as(u32, 0), r.currentImages.items[0].image_handle);
     try std.testing.expectEqual(@as(u32, 0), r.pendingImages.items[0].image_handle);
     try std.testing.expect(r.force_full_repaint);
+}
+
+test "renderer transmits pixel images through supported Kitty shared memory" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+
+    const pool = gp.initGlobalPool(std.testing.allocator);
+    defer gp.deinitGlobalPool();
+    defer link.deinitGlobalLinkPool();
+    var test_renderer = try TestRenderer.create(std.testing.allocator, 4, 2, pool);
+    defer test_renderer.deinit();
+    const value = try image.createFromRgba(std.testing.allocator, &[_]u8{ 255, 0, 0, 255 }, 1, 1, 4);
+    const image_handle = try handles.insert(.image, @ptrCast(value));
+    defer {
+        const token = handles.beginDestroy(image_handle, .image, image.Image).?;
+        token.ptr.deinit();
+        handles.finishDestroy(token.handle);
+    }
+    test_renderer.renderer.terminal.caps.kitty_graphics = true;
+    test_renderer.renderer.terminal.multiplexer = .none;
+    test_renderer.renderer.terminal.kitty_shared_memory_status = .supported;
+    test_renderer.renderer.kittyTransport.mode = .zlib;
+    test_renderer.renderer.kittyTransport.effective = .zlib;
+    test_renderer.renderer.kittyTransport.fallback = .compression;
+    try std.testing.expect(test_renderer.renderer.setKittyImageTransport(0));
+
+    try std.testing.expect(try test_renderer.renderer.getNextBuffer().drawImage(
+        value,
+        image_handle,
+        0,
+        0,
+        1,
+        1,
+        0,
+        0,
+        0,
+        0,
+        1,
+        1,
+        .auto,
+    ));
+    try std.testing.expectEqual(renderer.RenderStatus.rendered, test_renderer.renderer.render(true));
+    const output = test_renderer.memory.lastWrite();
+    try std.testing.expect(std.mem.find(u8, output, "a=t,f=32,s=1,v=1,S=4,i=") != null);
+    try std.testing.expect(std.mem.find(u8, output, ",t=s,q=2;") != null);
+    try std.testing.expect(std.mem.find(u8, output, ";/wAA\x1b\\") == null);
+    try std.testing.expectEqual(.raw, test_renderer.renderer.kittyTransport.effective);
+    try std.testing.expectEqual(.none, test_renderer.renderer.kittyTransport.fallback);
+}
+
+const KittySharedMemoryFallback = enum { tmux, png, unsupported, disabled };
+
+fn expectRendererKittySharedMemoryFallback(pool: *gp.GraphemePool, case: KittySharedMemoryFallback) !void {
+    var test_renderer = try TestRenderer.create(std.testing.allocator, 4, 2, pool);
+    defer test_renderer.deinit();
+    const value = try image.createFromRgba(std.testing.allocator, &[_]u8{ 255, 0, 0, 255 }, 1, 1, 4);
+    if (case == .png) value.encoded_png = try std.testing.allocator.dupe(u8, "png");
+    const image_handle = try handles.insert(.image, @ptrCast(value));
+    defer {
+        const token = handles.beginDestroy(image_handle, .image, image.Image).?;
+        token.ptr.deinit();
+        handles.finishDestroy(token.handle);
+    }
+    test_renderer.renderer.terminal.caps.kitty_graphics = true;
+    test_renderer.renderer.terminal.kitty_shared_memory_status = if (case == .unsupported) .unsupported else .supported;
+    if (case == .tmux) test_renderer.renderer.terminal.multiplexer = .tmux;
+    if (case == .disabled) test_renderer.renderer.terminal.kitty_shared_memory_ring.disabled = true;
+
+    try std.testing.expect(try test_renderer.renderer.getNextBuffer().drawImage(
+        value,
+        image_handle,
+        0,
+        0,
+        1,
+        1,
+        0,
+        0,
+        0,
+        0,
+        1,
+        1,
+        .kitty,
+    ));
+    try std.testing.expectEqual(renderer.RenderStatus.rendered, test_renderer.renderer.render(true));
+    const output = test_renderer.memory.lastWrite();
+    try std.testing.expect(std.mem.find(u8, output, "t=s") == null);
+    try std.testing.expect(std.mem.find(u8, output, "\x1b_Ga=t") != null);
+    if (case == .png) {
+        try std.testing.expect(std.mem.find(u8, output, "a=t,f=100") != null);
+        try std.testing.expect(std.mem.find(u8, output, ";cG5n") != null);
+    } else {
+        try std.testing.expect(std.mem.find(u8, output, "a=t,f=24") != null);
+        try std.testing.expect(std.mem.find(u8, output, ";/wAA") != null);
+    }
+}
+
+test "renderer keeps direct Kitty fallbacks around shared memory" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+
+    const pool = gp.initGlobalPool(std.testing.allocator);
+    defer gp.deinitGlobalPool();
+    defer link.deinitGlobalLinkPool();
+    inline for ([_]KittySharedMemoryFallback{ .tmux, .png, .unsupported, .disabled }) |case| {
+        try expectRendererKittySharedMemoryFallback(pool, case);
+    }
 }
 
 test "renderer emits Sixel only with known pixel dimensions" {

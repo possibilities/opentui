@@ -42,6 +42,8 @@ export type StdinEvent =
 
 export interface StdinParserProtocolContext {
   kittyKeyboardEnabled: boolean
+  pixelMouseEnabled: boolean
+  pixelMouseFenceTarget: boolean | null
   privateCapabilityRepliesActive: boolean
   pixelResolutionQueryActive: boolean
   explicitWidthCprActive: boolean
@@ -121,6 +123,8 @@ const EMPTY_BYTES = new Uint8Array(0)
 const KEY_DECODER = new TextDecoder()
 const DEFAULT_PROTOCOL_CONTEXT: StdinParserProtocolContext = {
   kittyKeyboardEnabled: false,
+  pixelMouseEnabled: false,
+  pixelMouseFenceTarget: null,
   privateCapabilityRepliesActive: false,
   pixelResolutionQueryActive: false,
   explicitWidthCprActive: false,
@@ -273,8 +277,28 @@ function bytesEqual(left: Uint8Array, right: Uint8Array): boolean {
   return true
 }
 
+function sgrPixelModeReplyState(sequence: Uint8Array): number | null {
+  if (
+    sequence.length !== 11 ||
+    sequence[0] !== ESC ||
+    sequence[1] !== 0x5b ||
+    sequence[2] !== 0x3f ||
+    sequence[3] !== 0x31 ||
+    sequence[4] !== 0x30 ||
+    sequence[5] !== 0x31 ||
+    sequence[6] !== 0x36 ||
+    sequence[7] !== 0x3b ||
+    sequence[9] !== 0x24 ||
+    sequence[10] !== 0x79
+  ) {
+    return null
+  }
+  const state = sequence[8]! - 0x30
+  return state >= 0 && state <= 4 ? state : null
+}
+
 // Checks whether a byte sequence is a complete SGR mouse report:
-// ESC [ < Ps ; Ps ; Ps M/m  (three semicolon-separated digit groups).
+// ESC [ < Ps ; Ps ; Ps M/m  (three semicolon-separated signed decimal groups).
 function isMouseSgrSequence(sequence: Uint8Array): boolean {
   if (sequence.length < 7) {
     return false
@@ -291,6 +315,7 @@ function isMouseSgrSequence(sequence: Uint8Array): boolean {
 
   let part = 0
   let hasDigit = false
+  let hasSign = false
   for (let index = 3; index < sequence.length - 1; index += 1) {
     const byte = sequence[index]!
     if (byte >= 0x30 && byte <= 0x39) {
@@ -298,9 +323,15 @@ function isMouseSgrSequence(sequence: Uint8Array): boolean {
       continue
     }
 
+    if (byte === 0x2d && !hasDigit && !hasSign) {
+      hasSign = true
+      continue
+    }
+
     if (byte === 0x3b && hasDigit && part < 2) {
       part += 1
       hasDigit = false
+      hasSign = false
       continue
     }
 
@@ -628,6 +659,8 @@ export class StdinParser {
     this.protocolContext = {
       ...DEFAULT_PROTOCOL_CONTEXT,
       kittyKeyboardEnabled: options.protocolContext?.kittyKeyboardEnabled ?? false,
+      pixelMouseEnabled: options.protocolContext?.pixelMouseEnabled ?? false,
+      pixelMouseFenceTarget: options.protocolContext?.pixelMouseFenceTarget ?? null,
       privateCapabilityRepliesActive: options.protocolContext?.privateCapabilityRepliesActive ?? false,
       pixelResolutionQueryActive: options.protocolContext?.pixelResolutionQueryActive ?? false,
       explicitWidthCprActive: options.protocolContext?.explicitWidthCprActive ?? false,
@@ -1276,6 +1309,11 @@ export class StdinParser {
             continue
           }
 
+          if (byte === 0x2d && !this.state.hasDigit) {
+            this.cursor += 1
+            continue
+          }
+
           if (byte === 0x3b && this.state.hasDigit && this.state.part < 2) {
             this.cursor += 1
             this.state = { tag: "csi_sgr_mouse", part: this.state.part + 1, hasDigit: false }
@@ -1313,7 +1351,7 @@ export class StdinParser {
             continue
           }
 
-          if (isAsciiDigit(byte) || byte === 0x3b || byte === 0x4d || byte === 0x6d) {
+          if (isAsciiDigit(byte) || byte === 0x2d || byte === 0x3b || byte === 0x4d || byte === 0x6d) {
             this.state = { tag: "csi_sgr_mouse", part: this.state.part, hasDigit: this.state.hasDigit }
             continue
           }
@@ -1585,7 +1623,9 @@ export class StdinParser {
 
           if (byte >= 0x40 && byte <= 0x7e) {
             const end = this.cursor + 1
-            this.emitOpaqueResponse("csi", bytes.subarray(this.unitStart, end))
+            const sequence = bytes.subarray(this.unitStart, end)
+            this.applyPixelMouseFence(sequence)
+            this.emitOpaqueResponse("csi", sequence)
             this.state = { tag: "ground" }
             this.consumePrefix(end)
             continue
@@ -1771,7 +1811,7 @@ export class StdinParser {
             continue
           }
 
-          if ((byte >= 0x30 && byte <= 0x39) || byte === 0x3b) {
+          if ((byte >= 0x30 && byte <= 0x39) || byte === 0x2d || byte === 0x3b) {
             this.cursor += 1
             continue
           }
@@ -1849,7 +1889,7 @@ export class StdinParser {
   }
 
   private emitMouse(rawBytes: Uint8Array, encoding: "sgr" | "x10"): void {
-    const event = this.mouseParser.parseMouseEvent(rawBytes)
+    const event = this.mouseParser.parseMouseEvent(rawBytes, this.protocolContext.pixelMouseEnabled)
     if (!event) {
       this.emitOpaqueResponse("unknown", rawBytes)
       return
@@ -1861,6 +1901,18 @@ export class StdinParser {
       encoding,
       event,
     })
+  }
+
+  private applyPixelMouseFence(sequence: Uint8Array): void {
+    const target = this.protocolContext.pixelMouseFenceTarget
+    if (target === null) return
+    const replyState = sgrPixelModeReplyState(sequence)
+    if (replyState === null) return
+    this.protocolContext = {
+      ...this.protocolContext,
+      pixelMouseEnabled: target && (replyState === 1 || replyState === 3),
+      pixelMouseFenceTarget: null,
+    }
   }
 
   // Handles single bytes in the 0x80–0xFF range that aren't valid UTF-8

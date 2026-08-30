@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test"
 import { createTestRenderer, MouseButtons, type MockMouse, type TestRenderer } from "../testing.js"
+import { createTerminalCapabilities } from "../testing/terminal-capabilities.js"
 import { Renderable, type RenderableOptions } from "../Renderable.js"
 import { link, t } from "../lib/styled-text.js"
 import { TextRenderable } from "../renderables/Text.js"
@@ -255,6 +256,272 @@ describe("renderer handleMouseData", () => {
       expect(events).toHaveLength(2)
       expect(events[0]).toMatchObject({ type: "down", x: clickX, y: clickY, button: 0 })
       expect(events[1]).toMatchObject({ type: "up", x: clickX, y: clickY, button: 0 })
+    } finally {
+      renderer.destroy()
+    }
+  })
+
+  test("pixel reports retain exact coordinates while hit-testing in cells", async () => {
+    try {
+      const target = new TestRenderable(renderer, {
+        id: "pixel-target",
+        position: "absolute",
+        left: 2,
+        top: 3,
+        width: 6,
+        height: 4,
+      })
+      renderer.root.add(target)
+      await renderOnce()
+
+      const internals = renderer as any
+      internals._resolution = { width: 400, height: 400 }
+      internals.waitingForPixelResolution = false
+      internals.pixelResolutionRequeryPending = false
+      let observed: MouseEvent | null = null
+      target.onMouseDown = (event) => {
+        observed = event
+      }
+
+      expect(
+        internals.processSingleMouseEvent({
+          type: "down",
+          button: 0,
+          x: 25,
+          y: 70,
+          pixelX: 25,
+          pixelY: 70,
+          modifiers: { shift: false, alt: false, ctrl: false },
+        }),
+      ).toBe(true)
+
+      expect(observed).not.toBeNull()
+      expect(observed!).toMatchObject({ x: 2, y: 3, pixelX: 25, pixelY: 70 })
+    } finally {
+      renderer.destroy()
+    }
+  })
+
+  test("pixel reports are consumed before a valid terminal resolution exists", async () => {
+    try {
+      const target = new TestRenderable(renderer, {
+        id: "unresolved-pixel-target",
+        position: "absolute",
+        left: 0,
+        top: 0,
+        width: 40,
+        height: 20,
+      })
+      renderer.root.add(target)
+      await renderOnce()
+
+      let count = 0
+      target.onMouseDown = () => count++
+      const internals = renderer as any
+      internals._resolution = null
+      expect(
+        internals.processSingleMouseEvent({
+          type: "down",
+          button: 0,
+          x: 10,
+          y: 10,
+          pixelX: 10,
+          pixelY: 10,
+          modifiers: { shift: false, alt: false, ctrl: false },
+        }),
+      ).toBe(true)
+      expect(count).toBe(0)
+    } finally {
+      renderer.destroy()
+    }
+  })
+
+  test("late SGR pixel detection changes parser units only after the fenced reply", () => {
+    const internals = renderer as any
+    const originalProcess = internals.lib.processCapabilityResponse
+    const originalGet = internals.lib.getTerminalCapabilities
+    try {
+      internals.lib.processCapabilityResponse = () => {}
+      internals.lib.getTerminalCapabilities = () => createTerminalCapabilities({ sgr_pixels: true })
+      expect(internals.processCapabilitySequence("\x1b[?1016;1$y", false)).toBe(true)
+      expect(internals.pixelMouseFenceTarget).toBe(true)
+      expect(internals.stdinParser.protocolContext.pixelMouseEnabled).toBe(false)
+
+      expect(internals.processCapabilitySequence("\x1b[?1016;1$y", false)).toBe(true)
+      expect(internals.pixelMouseFenceTarget).toBeNull()
+      expect(internals.stdinParser.protocolContext.pixelMouseEnabled).toBe(true)
+
+      internals.disableMouse()
+      expect(internals.stdinParser.protocolContext.pixelMouseEnabled).toBe(false)
+    } finally {
+      internals.lib.processCapabilityResponse = originalProcess
+      internals.lib.getTerminalCapabilities = originalGet
+      renderer.destroy()
+    }
+  })
+
+  test("SGR pixel demotion keeps pixel units until the fenced reply", () => {
+    const internals = renderer as any
+    const originalProcess = internals.lib.processCapabilityResponse
+    const originalGet = internals.lib.getTerminalCapabilities
+    try {
+      internals._capabilities = createTerminalCapabilities({ sgr_pixels: true })
+      internals.updateStdinParserProtocolContext({ pixelMouseEnabled: true })
+      internals.lib.processCapabilityResponse = () => {}
+      internals.lib.getTerminalCapabilities = () => createTerminalCapabilities({ sgr_pixels: false })
+
+      expect(internals.processCapabilitySequence("\x1b[?1016;4$y", false)).toBe(true)
+      expect(internals.pixelMouseFenceTarget).toBe(false)
+      expect(internals.stdinParser.protocolContext.pixelMouseEnabled).toBe(true)
+
+      expect(internals.processCapabilitySequence("\x1b[?1016;4$y", false)).toBe(true)
+      expect(internals.pixelMouseFenceTarget).toBeNull()
+      expect(internals.stdinParser.protocolContext.pixelMouseEnabled).toBe(false)
+    } finally {
+      internals.lib.processCapabilityResponse = originalProcess
+      internals.lib.getTerminalCapabilities = originalGet
+      renderer.destroy()
+    }
+  })
+
+  test("post-capability-window pixel fences resolve inside the stdin parser", () => {
+    const internals = renderer as any
+    try {
+      internals.removeInputHandler(internals.capabilityHandler)
+      internals.updateStdinParserProtocolContext({
+        privateCapabilityRepliesActive: false,
+        pixelMouseEnabled: false,
+        pixelMouseFenceTarget: null,
+      })
+      internals._capabilities = createTerminalCapabilities({ sgr_pixels: true })
+
+      internals.enableMouse()
+      expect(internals.stdinParser.protocolContext.pixelMouseFenceTarget).toBe(true)
+      internals.stdinListener(Buffer.from("\x1b[?1016;1$y"))
+
+      expect(internals.stdinParser.protocolContext.pixelMouseEnabled).toBe(true)
+      expect(internals.stdinParser.protocolContext.pixelMouseFenceTarget).toBeNull()
+      // No capability handler remains to mirror the push-time transition.
+      expect(internals.pixelMouseFenceTarget).toBe(true)
+    } finally {
+      renderer.destroy()
+    }
+  })
+
+  test("pixel hit-testing clamps terminal padding while preserving its exact coordinates", async () => {
+    try {
+      const target = new TestRenderable(renderer, {
+        id: "pixel-padding-target",
+        position: "absolute",
+        left: 0,
+        top: 0,
+        width: 40,
+        height: 20,
+      })
+      renderer.root.add(target)
+      await renderOnce()
+
+      const internals = renderer as any
+      internals._resolution = { width: 800, height: 800 }
+      internals.waitingForPixelResolution = false
+      internals.pixelResolutionRequeryPending = false
+      const observed: Array<Pick<MouseEvent, "x" | "y" | "pixelX" | "pixelY">> = []
+      target.onMouseMove = (event) => observed.push(event)
+
+      internals.processSingleMouseEvent({
+        type: "move",
+        button: 0,
+        x: -3,
+        y: 40,
+        pixelX: -3,
+        pixelY: 40,
+        modifiers: { shift: false, alt: false, ctrl: false },
+      })
+      internals.processSingleMouseEvent({
+        type: "move",
+        button: 0,
+        x: 812,
+        y: 900,
+        pixelX: 812,
+        pixelY: 900,
+        modifiers: { shift: false, alt: false, ctrl: false },
+      })
+
+      expect(observed).toEqual([
+        expect.objectContaining({ x: 0, y: 1, pixelX: -3, pixelY: 40 }),
+        expect.objectContaining({ x: 39, y: 19, pixelX: 812, pixelY: 900 }),
+      ])
+    } finally {
+      renderer.destroy()
+    }
+  })
+
+  test("pixel reports stay paused while a resize resolution query is pending", async () => {
+    try {
+      const target = new TestRenderable(renderer, {
+        id: "pixel-requery-target",
+        position: "absolute",
+        left: 0,
+        top: 0,
+        width: 40,
+        height: 20,
+      })
+      renderer.root.add(target)
+      await renderOnce()
+
+      let count = 0
+      target.onMouseMove = () => count++
+      const internals = renderer as any
+      internals._resolution = { width: 400, height: 400 }
+      internals.waitingForPixelResolution = true
+      internals.pixelResolutionRequeryPending = false
+      expect(
+        internals.processSingleMouseEvent({
+          type: "move",
+          button: 0,
+          x: 25,
+          y: 70,
+          pixelX: 25,
+          pixelY: 70,
+          modifiers: { shift: false, alt: false, ctrl: false },
+        }),
+      ).toBe(true)
+      expect(count).toBe(0)
+    } finally {
+      renderer.destroy()
+    }
+  })
+
+  test("synthetic hover events preserve the latest pixel coordinates", async () => {
+    try {
+      const target = new TestRenderable(renderer, {
+        id: "pixel-hover-target",
+        position: "absolute",
+        left: 2,
+        top: 3,
+        width: 6,
+        height: 4,
+      })
+      renderer.root.add(target)
+      await renderOnce()
+
+      let observed: MouseEvent | null = null
+      target.onMouseOver = (event) => {
+        observed = event
+      }
+      const internals = renderer as any
+      internals._hasPointer = true
+      internals._latestPointer = { x: 2, y: 3, pixelX: 25, pixelY: 70 }
+      internals.lastOverRenderable = undefined
+      internals.lastOverRenderableNum = 0
+      const originalHitTest = renderer.hitTest
+      renderer.hitTest = () => target.num
+      try {
+        internals.recheckHoverState()
+      } finally {
+        renderer.hitTest = originalHitTest
+      }
+      expect(observed).toMatchObject({ type: "over", x: 2, y: 3, pixelX: 25, pixelY: 70 })
     } finally {
       renderer.destroy()
     }
@@ -1425,6 +1692,45 @@ describe("renderer handleMouseData split height", () => {
 
       expect(clicked.url).toBe(url)
       expect(renderer.getLinkAt(text.x + 1, screenY)).toBeNull()
+    } finally {
+      renderer.destroy()
+    }
+  })
+
+  test("split height offsets pixel and cell coordinates in the same space", async () => {
+    try {
+      const target = new TestRenderable(renderer, {
+        id: "split-pixel-target",
+        position: "absolute",
+        left: 2,
+        top: 1,
+        width: 6,
+        height: 3,
+      })
+      renderer.root.add(target)
+      await renderOnce()
+
+      const internals = renderer as any
+      internals._resolution = { width: 800, height: 800 }
+      internals.waitingForPixelResolution = false
+      internals.pixelResolutionRequeryPending = false
+      let downEvent: MouseEvent | null = null
+      target.onMouseDown = (event) => {
+        downEvent = event
+      }
+
+      const renderOffset = baseHeight - splitHeight
+      internals.processSingleMouseEvent({
+        type: "down",
+        button: 0,
+        x: 50,
+        y: (renderOffset + target.y) * 40 + 10,
+        pixelX: 50,
+        pixelY: (renderOffset + target.y) * 40 + 10,
+        modifiers: { shift: false, alt: false, ctrl: false },
+      })
+
+      expect(downEvent).toMatchObject({ x: target.x, y: target.y, pixelX: 50, pixelY: 50 })
     } finally {
       renderer.destroy()
     }

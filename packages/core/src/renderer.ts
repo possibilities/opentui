@@ -241,6 +241,11 @@ export interface CliRendererConfig {
 // - "split-footer": Keep the renderer in a reserved footer on the main screen.
 export type ScreenMode = "alternate-screen" | "main-screen" | "split-footer"
 
+function sgrPixelModeReplyState(sequence: string): number | null {
+  const match = /\x1b\[\?1016;([0-4])\$y/u.exec(sequence)
+  return match ? Number(match[1]) : null
+}
+
 // Controls writes that go through the configured `stdout.write`.
 //
 // - "capture-stdout": Queue stdout and replay it above the split footer.
@@ -655,6 +660,8 @@ export class MouseEvent {
   public readonly button: number
   public readonly x: number
   public readonly y: number
+  public readonly pixelX?: number
+  public readonly pixelY?: number
   public readonly source?: Renderable
   public readonly modifiers: {
     shift: boolean
@@ -682,6 +689,8 @@ export class MouseEvent {
     this.button = attributes.button
     this.x = attributes.x
     this.y = attributes.y
+    this.pixelX = attributes.pixelX
+    this.pixelY = attributes.pixelY
     this.modifiers = attributes.modifiers
     this.scroll = attributes.scroll
     this.source = attributes.source
@@ -922,7 +931,8 @@ export class CliRenderer extends EventEmitter implements RenderContext {
     if (width > 0 && height > 0) this.handleResize(width, height)
   }).bind(this)
   private _capabilities: TerminalCapabilities | null = null
-  private _latestPointer: { x: number; y: number } = { x: 0, y: 0 }
+  private pixelMouseFenceTarget: boolean | null = null
+  private _latestPointer: { x: number; y: number; pixelX?: number; pixelY?: number } = { x: 0, y: 0 }
   private _hasPointer: boolean = false
   private _lastPointerModifiers: RawMouseEvent["modifiers"] = {
     shift: false,
@@ -1269,6 +1279,8 @@ export class CliRenderer extends EventEmitter implements RenderContext {
       useKittyKeyboard: useKittyForParsing,
       protocolContext: {
         kittyKeyboardEnabled: useKittyForParsing,
+        pixelMouseEnabled: false,
+        pixelMouseFenceTarget: null,
         privateCapabilityRepliesActive: false,
         pixelResolutionQueryActive: false,
         explicitWidthCprActive: false,
@@ -3242,10 +3254,14 @@ export class CliRenderer extends EventEmitter implements RenderContext {
   private enableMouse(): void {
     this._useMouse = true
     this.lib.enableMouse(this.rendererPtr, this.enableMouseMovement)
+    if (this._capabilities?.sgr_pixels) this.armPixelMouseFence(true)
+    else this.updateStdinParserProtocolContext({ pixelMouseEnabled: false })
   }
 
   private disableMouse(): void {
     this._useMouse = false
+    this.pixelMouseFenceTarget = null
+    this.updateStdinParserProtocolContext({ pixelMouseEnabled: false, pixelMouseFenceTarget: null })
     this.setCapturedRenderable(undefined)
     this.stdinParser?.resetMouseState()
     this.lib.disableMouse(this.rendererPtr)
@@ -3402,8 +3418,27 @@ export class CliRenderer extends EventEmitter implements RenderContext {
       return false
     }
 
+    const previousSgrPixels = Boolean(this._capabilities?.sgr_pixels)
+    const pixelReplyState = sgrPixelModeReplyState(sequence)
+    const pendingPixelFence = this.pixelMouseFenceTarget
     this.lib.processCapabilityResponse(this.rendererPtr, sequence)
     this._capabilities = this.lib.getTerminalCapabilities(this.rendererPtr)
+    const supportsSgrPixels = Boolean(this._capabilities?.sgr_pixels)
+    if (pixelReplyState !== null && pendingPixelFence !== null) {
+      this.pixelMouseFenceTarget = null
+      const pixelModeActive = pixelReplyState === 1 || pixelReplyState === 3
+      this.updateStdinParserProtocolContext({
+        pixelMouseEnabled: Boolean(this._useMouse && pendingPixelFence && supportsSgrPixels && pixelModeActive),
+        pixelMouseFenceTarget: null,
+      })
+    } else if (this._useMouse && supportsSgrPixels !== previousSgrPixels) {
+      // Native emitted the mode change and a DECRQM query while processing
+      // this capability transition. Wait for that serialized reply before
+      // changing how byte-identical SGR reports are interpreted.
+      this.armPixelMouseFence(supportsSgrPixels)
+    } else if (!this._useMouse) {
+      this.updateStdinParserProtocolContext({ pixelMouseEnabled: false, pixelMouseFenceTarget: null })
+    }
     if (this._capabilities?.terminal?.from_xtversion) {
       this.resolveXtVersionWaiters()
     }
@@ -3450,6 +3485,7 @@ export class CliRenderer extends EventEmitter implements RenderContext {
       // window was unfocused.
       if (this.shouldRestoreModesOnNextFocus) {
         this.lib.restoreTerminalModes(this.rendererPtr)
+        if (this._useMouse && this._capabilities?.sgr_pixels) this.armPixelMouseFence(true)
         this.shouldRestoreModesOnNextFocus = false
       }
       if (this._terminalFocusState !== true) {
@@ -3484,6 +3520,11 @@ export class CliRenderer extends EventEmitter implements RenderContext {
     }
 
     return false
+  }
+
+  private armPixelMouseFence(target: boolean): void {
+    this.pixelMouseFenceTarget = target
+    this.updateStdinParserProtocolContext({ pixelMouseFenceTarget: target })
   }
 
   private drainStdinParser(): void {
@@ -3629,15 +3670,47 @@ export class CliRenderer extends EventEmitter implements RenderContext {
   }
 
   private processSingleMouseEvent(mouseEvent: RawMouseEvent): boolean {
+    if (mouseEvent.pixelX !== undefined || mouseEvent.pixelY !== undefined) {
+      const resolution = this._resolution
+      if (
+        mouseEvent.pixelX === undefined ||
+        mouseEvent.pixelY === undefined ||
+        !resolution ||
+        this.waitingForPixelResolution ||
+        this.pixelResolutionRequeryPending ||
+        resolution.width <= 0 ||
+        resolution.height <= 0 ||
+        this._terminalWidth <= 0 ||
+        this._terminalHeight <= 0 ||
+        !Number.isFinite(mouseEvent.pixelX) ||
+        !Number.isFinite(mouseEvent.pixelY)
+      ) {
+        // Pixel reports cannot be hit-tested safely before the terminal's
+        // asynchronous CSI 14 t response establishes their coordinate space.
+        return true
+      }
+      const cellWidth = resolution.width / this._terminalWidth
+      const cellHeight = resolution.height / this._terminalHeight
+      mouseEvent.x = Math.max(0, Math.min(this._terminalWidth - 1, Math.floor(mouseEvent.pixelX / cellWidth)))
+      mouseEvent.y = Math.max(0, Math.min(this._terminalHeight - 1, Math.floor(mouseEvent.pixelY / cellHeight)))
+    }
+
     if (this._splitHeight > 0) {
       if (mouseEvent.y < this.renderOffset) {
         return false
       }
       mouseEvent.y -= this.renderOffset
+      if (mouseEvent.pixelY !== undefined && this._resolution && this._terminalHeight > 0) {
+        mouseEvent.pixelY -= (this.renderOffset * this._resolution.height) / this._terminalHeight
+      }
     }
 
-    this._latestPointer.x = mouseEvent.x
-    this._latestPointer.y = mouseEvent.y
+    this._latestPointer = {
+      x: mouseEvent.x,
+      y: mouseEvent.y,
+      pixelX: mouseEvent.pixelX,
+      pixelY: mouseEvent.pixelY,
+    }
     this._hasPointer = true
     this._lastPointerModifiers = mouseEvent.modifiers
 
@@ -3837,8 +3910,7 @@ export class CliRenderer extends EventEmitter implements RenderContext {
     const baseEvent: RawMouseEvent = {
       type: "move",
       button: 0,
-      x: this._latestPointer.x,
-      y: this._latestPointer.y,
+      ...this._latestPointer,
       modifiers: this._lastPointerModifiers,
     }
 
