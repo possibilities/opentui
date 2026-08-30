@@ -10,6 +10,9 @@ export type RawMouseEvent = {
   button: number
   x: number
   y: number
+  /** Exact zero-based terminal pixel coordinates when DEC mode 1016 is active. */
+  pixelX?: number
+  pixelY?: number
   modifiers: { shift: boolean; alt: boolean; ctrl: boolean }
   scroll?: ScrollInfo
 }
@@ -40,19 +43,19 @@ export class MouseParser {
     return buf.toString("latin1")
   }
 
-  public parseMouseEvent(data: Buffer | Uint8Array): RawMouseEvent | null {
+  public parseMouseEvent(data: Buffer | Uint8Array, pixelMode = false): RawMouseEvent | null {
     const str = this.decodeInput(data)
-    const parsed = this.parseMouseSequenceAt(str, 0)
+    const parsed = this.parseMouseSequenceAt(str, 0, pixelMode)
     return parsed?.event ?? null
   }
 
-  public parseAllMouseEvents(data: Buffer | Uint8Array): RawMouseEvent[] {
+  public parseAllMouseEvents(data: Buffer | Uint8Array, pixelMode = false): RawMouseEvent[] {
     const str = this.decodeInput(data)
     const events: RawMouseEvent[] = []
     let offset = 0
 
     while (offset < str.length) {
-      const parsed = this.parseMouseSequenceAt(str, offset)
+      const parsed = this.parseMouseSequenceAt(str, offset, pixelMode)
       if (!parsed) {
         // Stop at the first non-mouse sequence. Callers can decide whether to
         // route any remaining data through keyboard/terminal input handling.
@@ -66,12 +69,12 @@ export class MouseParser {
     return events
   }
 
-  private parseMouseSequenceAt(str: string, offset: number): ParsedMouseSequence | null {
+  private parseMouseSequenceAt(str: string, offset: number, pixelMode: boolean): ParsedMouseSequence | null {
     if (!str.startsWith("\x1b[", offset)) return null
     const introducer = str[offset + 2]
 
     if (introducer === "<") {
-      return this.parseSgrSequence(str, offset)
+      return this.parseSgrSequence(str, offset, pixelMode)
     }
 
     if (introducer === "M") {
@@ -81,9 +84,10 @@ export class MouseParser {
     return null
   }
 
-  private parseSgrSequence(str: string, offset: number): ParsedMouseSequence | null {
+  private parseSgrSequence(str: string, offset: number, pixelMode: boolean): ParsedMouseSequence | null {
     let index = offset + 3
     const values = [0, 0, 0]
+    const negative = [false, false, false]
     let part = 0
     let hasDigit = false
 
@@ -99,6 +103,12 @@ export class MouseParser {
       }
 
       switch (char) {
+        case "-": {
+          if (hasDigit || negative[part]) return null
+          negative[part] = true
+          index++
+          break
+        }
         case ";": {
           if (!hasDigit || part >= 2) return null
           part++
@@ -110,8 +120,10 @@ export class MouseParser {
         case "m": {
           if (!hasDigit || part !== 2) return null
 
+          const signedValues = values.map((value, valueIndex) => (negative[valueIndex] ? -value : value))
+
           return {
-            event: this.decodeSgrEvent(values[0]!, values[1]!, values[2]!, char),
+            event: this.decodeSgrEvent(signedValues[0]!, signedValues[1]!, signedValues[2]!, char, pixelMode),
             consumed: index - offset + 1,
           }
         }
@@ -138,7 +150,13 @@ export class MouseParser {
     }
   }
 
-  private decodeSgrEvent(rawButtonCode: number, wireX: number, wireY: number, pressRelease: "M" | "m"): RawMouseEvent {
+  private decodeSgrEvent(
+    rawButtonCode: number,
+    wireX: number,
+    wireY: number,
+    pressRelease: "M" | "m",
+    pixelMode: boolean,
+  ): RawMouseEvent {
     const button = rawButtonCode & 3
     const isScroll = (rawButtonCode & 64) !== 0
     const scrollDirection = !isScroll ? undefined : MouseParser.SCROLL_DIRECTIONS[button]
@@ -179,11 +197,17 @@ export class MouseParser {
       }
     }
 
+    // SGR-cell coordinates are one-based by protocol. Mode 1016 reports
+    // Ghostty's zero-based device-pixel position directly, including padding
+    // positions outside the terminal grid.
+    const x = wireX - (pixelMode ? 0 : 1)
+    const y = wireY - (pixelMode ? 0 : 1)
     return {
       type,
       button: button === 3 ? 0 : button,
-      x: wireX - 1,
-      y: wireY - 1,
+      x,
+      y,
+      ...(pixelMode ? { pixelX: x, pixelY: y } : {}),
       modifiers,
       scroll: scrollInfo,
     }

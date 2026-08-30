@@ -1,4 +1,6 @@
 const std = @import("std");
+const builtin = @import("builtin");
+const shared_memory = @import("../kitty-shared-memory.zig");
 const terminal_image = @import("../terminal-image.zig");
 const image = @import("../image.zig");
 
@@ -135,6 +137,138 @@ pub fn decodeKittyChunks(payload: []const u8) ![]u8 {
         offset = end + 2;
     }
     return decoded.toOwnedSlice(std.testing.allocator);
+}
+
+fn decodeKittySharedMemoryPath(payload: []const u8) ![]u8 {
+    const start = std.mem.find(u8, payload, "\x1b_G") orelse return error.InvalidKittyPayload;
+    const separator = std.mem.findScalarPos(u8, payload, start + 3, ';') orelse return error.InvalidKittyPayload;
+    const end = std.mem.findPos(u8, payload, separator + 1, "\x1b\\") orelse payload.len;
+    const encoded = payload[separator + 1 .. end];
+    const decoded_len = try std.base64.standard.Decoder.calcSizeForSlice(encoded);
+    const decoded = try std.testing.allocator.alloc(u8, decoded_len);
+    errdefer std.testing.allocator.free(decoded);
+    try std.base64.standard.Decoder.decode(decoded, encoded);
+    return decoded;
+}
+
+fn sharedMemoryPathZ(path: []const u8) ![30:0]u8 {
+    if (path.len > 30) return error.InvalidKittyPayload;
+    var pathz: [30:0]u8 = undefined;
+    @memcpy(pathz[0..path.len], path);
+    pathz[path.len] = 0;
+    return pathz;
+}
+
+const FailAtTerminatorWriter = struct {
+    bytes: [256]u8 = undefined,
+    len: usize = 0,
+    interface: std.Io.Writer,
+
+    fn init() FailAtTerminatorWriter {
+        return .{
+            .interface = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} },
+        };
+    }
+
+    fn append(self: *FailAtTerminatorWriter, bytes: []const u8) std.Io.Writer.Error!void {
+        if (std.mem.eql(u8, bytes, "\x1b\\")) return error.WriteFailed;
+        if (self.len + bytes.len > self.bytes.len) return error.WriteFailed;
+        @memcpy(self.bytes[self.len..][0..bytes.len], bytes);
+        self.len += bytes.len;
+    }
+
+    fn drain(writer: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const self: *FailAtTerminatorWriter = @alignCast(@fieldParentPtr("interface", writer));
+        var written: usize = 0;
+        for (data[0 .. data.len - 1]) |slice| {
+            try self.append(slice);
+            written += slice.len;
+        }
+        const pattern = data[data.len - 1];
+        for (0..splat) |_| {
+            try self.append(pattern);
+            written += pattern.len;
+        }
+        return written;
+    }
+};
+
+test "Kitty shared-memory transmission names exact RGBA pixels without Base64 image data" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+
+    const pixels = [_]u8{ 1, 2, 3, 255, 4, 5, 6, 255 };
+    const value = try image.createFromRgba(std.testing.allocator, &pixels, 2, 1, 8);
+    defer value.deinit();
+    var ring = shared_memory.Ring.init();
+    defer ring.deinit();
+    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer output.deinit();
+
+    try std.testing.expect(try terminal_image.tryWriteKittyTransmitSharedMemory(&output.writer, value, 7, &ring));
+    try std.testing.expect(std.mem.find(u8, output.written(), "a=t,f=32,s=2,v=1,S=8,i=7,t=s,q=2;") != null);
+    const path = try decodeKittySharedMemoryPath(output.written());
+    defer std.testing.allocator.free(path);
+    const pathz = try sharedMemoryPathZ(path);
+    const flags: c_int = @bitCast(std.c.O{ .ACCMODE = .RDONLY });
+    const fd = std.c.shm_open(&pathz, flags, @as(c_uint, 0));
+    try std.testing.expectEqual(std.posix.E.SUCCESS, std.c.errno(fd));
+    defer _ = std.c.close(fd);
+    const mapping = try std.posix.mmap(
+        null,
+        pixels.len,
+        .{ .READ = true },
+        std.c.MAP{ .TYPE = .SHARED },
+        fd,
+        0,
+    );
+    defer std.posix.munmap(mapping);
+    try std.testing.expectEqualSlices(u8, &pixels, mapping[0..pixels.len]);
+    _ = std.c.shm_unlink(&pathz);
+}
+
+test "Kitty shared-memory transmission ignores empty images without poisoning the ring" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+
+    var empty_pixels: [0]u8 = .{};
+    const value = try std.testing.allocator.create(image.Image);
+    value.* = .{
+        .allocator = std.testing.allocator,
+        .pixels = &empty_pixels,
+        .metadata = .{},
+    };
+    defer value.deinit();
+    var ring = shared_memory.Ring.init();
+    defer ring.deinit();
+    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer output.deinit();
+
+    for (0..shared_memory.failure_limit) |_| {
+        try std.testing.expect(!try terminal_image.tryWriteKittyTransmitSharedMemory(&output.writer, value, 7, &ring));
+    }
+    try std.testing.expect(!ring.isDisabled());
+    try std.testing.expectEqual(@as(usize, 0), output.written().len);
+}
+
+test "Kitty shared-memory transmission unlinks when terminal command writing fails" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+
+    const value = try image.createFromRgba(std.testing.allocator, &[_]u8{ 1, 2, 3, 255 }, 1, 1, 4);
+    defer value.deinit();
+    var ring = shared_memory.Ring.init();
+    defer ring.deinit();
+    var output = FailAtTerminatorWriter.init();
+
+    try std.testing.expectError(
+        error.WriteFailed,
+        terminal_image.tryWriteKittyTransmitSharedMemory(&output.interface, value, 9, &ring),
+    );
+    const path = try decodeKittySharedMemoryPath(output.bytes[0..output.len]);
+    defer std.testing.allocator.free(path);
+    const pathz = try sharedMemoryPathZ(path);
+    const flags: c_int = @bitCast(std.c.O{ .ACCMODE = .RDONLY });
+    const fd = std.c.shm_open(&pathz, flags, @as(c_uint, 0));
+    if (fd >= 0) _ = std.c.close(fd);
+    try std.testing.expectEqual(std.posix.E.NOENT, std.c.errno(fd));
 }
 
 test "kitty transmission chunks RGBA payloads and places without cursor movement" {

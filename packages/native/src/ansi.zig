@@ -306,7 +306,8 @@ pub const ANSI = struct {
     pub const disableAnyEventTracking = "\x1b[?1003l";
     pub const enableSGRMouseMode = "\x1b[?1006h";
     pub const disableSGRMouseMode = "\x1b[?1006l";
-    pub const mouseSetPixels = "\x1b[?1002;1003;1004;1016h";
+    pub const enableSGRPixelMouseMode = "\x1b[?1016h";
+    pub const disableSGRPixelMouseMode = "\x1b[?1016l";
 
     // Terminal capability queries
     pub const primaryDeviceAttrs = "\x1b[c";

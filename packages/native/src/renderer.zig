@@ -1392,7 +1392,7 @@ pub const CliRenderer = struct {
     ) !void {
         const transmit = try self.kittyPlacementTransmit(placement, .pixels);
         defer if (transmit.owned) transmit.image.deinit();
-        try terminal_image.writeKittyTransmit(writer, transmit.image, image_id, self.terminal.isInTmux());
+        try self.writeKittyTransmit(writer, transmit.image, image_id);
         try terminal_image.writeKittyPlacementAtCursor(
             writer,
             image_id,
@@ -2057,6 +2057,21 @@ pub const CliRenderer = struct {
         return .{ .image = opacity_image orelse source, .owned = opacity_image != null };
     }
 
+    fn writeKittyTransmit(
+        self: *CliRenderer,
+        writer: anytype,
+        image: *native_image.Image,
+        image_id: u32,
+    ) !void {
+        const tmux = self.terminal.isInTmux();
+        if (!tmux) {
+            if (self.terminal.kittySharedMemoryRing()) |ring| {
+                if (try terminal_image.tryWriteKittyTransmitSharedMemory(writer, image, image_id, ring)) return;
+            }
+        }
+        try terminal_image.writeKittyTransmit(writer, image, image_id, tmux);
+    }
+
     fn writeKittyImages(self: *CliRenderer, writer: anytype, force_place: bool) !void {
         const tmux = self.terminal.isInTmux();
         const next = self.nextRenderBuffer.image_placements.items;
@@ -2097,7 +2112,7 @@ pub const CliRenderer = struct {
             if (previous == null or retransmit) {
                 const transmit = try self.kittyPlacementTransmit(placement, .escape);
                 defer if (transmit.owned) transmit.image.deinit();
-                try terminal_image.writeKittyTransmit(writer, transmit.image, image_id, tmux);
+                try self.writeKittyTransmit(writer, transmit.image, image_id);
             } else if (force_place or previous.?.x != placement.x or previous.?.y != placement.y or previous.?.width != placement.width or previous.?.height != placement.height or
                 previous.?.source_x != placement.source_x or previous.?.source_y != placement.source_y or previous.?.source_width != placement.source_width or
                 previous.?.source_height != placement.source_height)

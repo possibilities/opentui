@@ -341,6 +341,28 @@ test "parseXtversion - full ghostty response" {
     try testing.expect(term.term_info.from_xtversion);
 }
 
+test "SGR pixel capability accepts active and inactive DECRPM states" {
+    var active = Terminal.init(.{});
+    active.processCapabilityResponse("\x1b[?1016;1$y");
+    try testing.expect(active.caps.sgr_pixels);
+
+    var inactive = Terminal.init(.{});
+    inactive.processCapabilityResponse("\x1b[?1016;2$y");
+    try testing.expect(inactive.caps.sgr_pixels);
+
+    var permanent = Terminal.init(.{});
+    permanent.processCapabilityResponse("\x1b[?1016;3$y");
+    try testing.expect(permanent.caps.sgr_pixels);
+
+    var unsupported = Terminal.init(.{});
+    unsupported.processCapabilityResponse("\x1b[?1016;0$y");
+    try testing.expect(!unsupported.caps.sgr_pixels);
+
+    unsupported.caps.sgr_pixels = true;
+    unsupported.processCapabilityResponse("\x1b[?1016;4$y");
+    try testing.expect(!unsupported.caps.sgr_pixels);
+}
+
 test "notifications - OSC99 query response enables OSC99 protocol" {
     var term = Terminal.init(.{});
 
@@ -789,6 +811,20 @@ const TestWriter = struct {
     }
 };
 
+fn expectSharedMemoryExists(object: anytype) !void {
+    const flags: c_int = @bitCast(std.c.O{ .ACCMODE = .RDONLY });
+    const fd = std.c.shm_open(object.path(), flags, @as(c_uint, 0));
+    try testing.expectEqual(std.posix.E.SUCCESS, std.c.errno(fd));
+    _ = std.c.close(fd);
+}
+
+fn expectSharedMemoryMissing(object: anytype) !void {
+    const flags: c_int = @bitCast(std.c.O{ .ACCMODE = .RDONLY });
+    const fd = std.c.shm_open(object.path(), flags, @as(c_uint, 0));
+    if (fd >= 0) _ = std.c.close(fd);
+    try testing.expectEqual(std.posix.E.NOENT, std.c.errno(fd));
+}
+
 test "queryTerminalSend - sends unwrapped queries when not in tmux" {
     var term = Terminal.init(.{});
 
@@ -936,6 +972,103 @@ test "sendPendingQueries - clears already-sent direct graphics probes after non-
     // Should clear pending flags
     try testing.expect(!term.capability_queries_pending);
     try testing.expect(!term.graphics_query_pending);
+}
+
+test "sendPendingQueries - Kitty shared-memory OK enables the medium and cleans the probe" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+
+    var term = Terminal.init(.{});
+    defer term.deinit();
+    term.term_info.from_xtversion = true;
+    term.caps.kitty_graphics = true;
+
+    var writer = TestWriter.init(testing.allocator);
+    defer writer.deinit();
+
+    try testing.expect(try term.sendPendingQueries(&writer));
+    const probe = term.kitty_shared_memory_probe orelse return error.SharedMemoryProbeMissing;
+    try expectSharedMemoryExists(&probe);
+    try testing.expect(std.mem.find(u8, writer.getWritten(), "a=q,f=32,s=1,v=1,S=4,i=31338,t=s;") != null);
+    try testing.expect(term.kittySharedMemoryRing() == null);
+
+    term.processCapabilityResponse("\x1b_Gi=31338;OK\x1b\\");
+
+    try testing.expect(term.kitty_shared_memory_probe == null);
+    try testing.expect(term.kittySharedMemoryRing() != null);
+    try expectSharedMemoryMissing(&probe);
+}
+
+test "sendPendingQueries - Kitty shared-memory error disables the medium and cleans the probe" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+
+    var term = Terminal.init(.{});
+    defer term.deinit();
+    try testing.expect(term.opts.env_map == null);
+    term.term_info.from_xtversion = true;
+    term.caps.kitty_graphics = true;
+
+    var writer = TestWriter.init(testing.allocator);
+    defer writer.deinit();
+
+    try testing.expect(try term.sendPendingQueries(&writer));
+    const probe = term.kitty_shared_memory_probe orelse return error.SharedMemoryProbeMissing;
+    try expectSharedMemoryExists(&probe);
+
+    term.processCapabilityResponse("\x1b_Gi=31338;ENOENT:No such file or directory\x1b\\");
+
+    try testing.expect(term.kitty_shared_memory_probe == null);
+    try testing.expect(term.kittySharedMemoryRing() == null);
+    try expectSharedMemoryMissing(&probe);
+}
+
+test "sendPendingQueries - Ghostty identity starts exactly one Kitty shared-memory probe" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+
+    var term = Terminal.init(.{});
+    defer term.deinit();
+    try testing.expect(!term.caps.kitty_graphics);
+    term.processCapabilityResponse("\x1bP>|ghostty 1.3.1\x1b\\");
+    try testing.expect(term.caps.kitty_graphics);
+
+    var writer = TestWriter.init(testing.allocator);
+    defer writer.deinit();
+
+    try testing.expect(try term.sendPendingQueries(&writer));
+    try testing.expectEqual(
+        @as(usize, 1),
+        std.mem.count(u8, writer.getWritten(), "a=q,f=32,s=1,v=1,S=4,i=31338,t=s;"),
+    );
+
+    writer.reset();
+    try testing.expect(!try term.sendPendingQueries(&writer));
+    try testing.expectEqual(@as(usize, 0), writer.getWritten().len);
+}
+
+test "sendPendingQueries - an unanswered Kitty shared-memory probe keeps direct fallback active" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+
+    var term = Terminal.init(.{});
+    var deinitialized = false;
+    defer if (!deinitialized) term.deinit();
+    term.term_info.from_xtversion = true;
+    term.caps.kitty_graphics = true;
+
+    var writer = TestWriter.init(testing.allocator);
+    defer writer.deinit();
+
+    try testing.expect(try term.sendPendingQueries(&writer));
+    const probe = term.kitty_shared_memory_probe orelse return error.SharedMemoryProbeMissing;
+    try expectSharedMemoryExists(&probe);
+    try testing.expect(term.kittySharedMemoryRing() == null);
+
+    writer.reset();
+    try testing.expect(!try term.sendPendingQueries(&writer));
+    try testing.expectEqual(@as(usize, 0), writer.getWritten().len);
+    try testing.expect(term.kittySharedMemoryRing() == null);
+
+    term.deinit();
+    deinitialized = true;
+    try expectSharedMemoryMissing(&probe);
 }
 
 test "sendPendingQueries - waits for xtversion before any passthrough retry" {
@@ -1818,10 +1951,92 @@ test "setMouseMode - enable with movement enables any-event tracking" {
     try testing.expect(term.state.mouse_movement);
 }
 
+test "setMouseMode - enables pixel coordinates only when detected" {
+    var term = Terminal.init(.{});
+    term.caps.sgr_pixels = true;
+    var writer = TestWriter.init(testing.allocator);
+    defer writer.deinit();
+
+    try term.setMouseMode(&writer, true, true);
+
+    const output = writer.getWritten();
+    const idx_enable_sgr = std.mem.find(u8, output, ansi.ANSI.enableSGRMouseMode).?;
+    const idx_enable_pixels = std.mem.find(u8, output, ansi.ANSI.enableSGRPixelMouseMode).?;
+    const idx_pixel_fence = std.mem.findPos(u8, output, idx_enable_pixels, ansi.ANSI.decrqmSgrPixels).?;
+    try testing.expect(idx_enable_sgr < idx_enable_pixels);
+    try testing.expect(idx_enable_pixels < idx_pixel_fence);
+    try testing.expect(term.state.pixel_mouse);
+
+    writer.reset();
+    try term.setMouseMode(&writer, false, true);
+    try testing.expect(std.mem.find(u8, writer.getWritten(), ansi.ANSI.disableSGRPixelMouseMode) != null);
+    try testing.expect(!term.state.pixel_mouse);
+}
+
+test "enableDetectedFeatures promotes an active mouse after late pixel detection" {
+    var term = Terminal.init(.{});
+    var writer = TestWriter.init(testing.allocator);
+    defer writer.deinit();
+
+    try term.setMouseMode(&writer, true, true);
+    try testing.expect(!term.state.pixel_mouse);
+    try testing.expect(std.mem.find(u8, writer.getWritten(), ansi.ANSI.enableSGRPixelMouseMode) == null);
+
+    writer.reset();
+    term.processCapabilityResponse("\x1b[?1016;1$y");
+    try term.enableDetectedFeatures(&writer, false);
+    try testing.expect(term.state.pixel_mouse);
+    try testing.expect(std.mem.find(u8, writer.getWritten(), ansi.ANSI.enableSGRPixelMouseMode) != null);
+    try testing.expect(std.mem.find(u8, writer.getWritten(), ansi.ANSI.decrqmSgrPixels) != null);
+
+    writer.reset();
+    try term.enableDetectedFeatures(&writer, false);
+    try testing.expect(std.mem.find(u8, writer.getWritten(), ansi.ANSI.enableSGRPixelMouseMode) == null);
+}
+
+test "pixel mouse remains disabled behind a multiplexer that relays 1016" {
+    var term = Terminal.init(.{});
+    term.multiplexer = .tmux;
+    term.processCapabilityResponse("\x1b[?1016;2$y");
+    try testing.expect(term.caps.sgr_pixels);
+    try testing.expect(!term.getCapabilities().sgr_pixels);
+
+    var writer = TestWriter.init(testing.allocator);
+    defer writer.deinit();
+    try term.setMouseMode(&writer, true, true);
+
+    try testing.expect(!term.state.pixel_mouse);
+    try testing.expect(std.mem.find(u8, writer.getWritten(), ansi.ANSI.enableSGRMouseMode) != null);
+    try testing.expect(std.mem.find(u8, writer.getWritten(), ansi.ANSI.enableSGRPixelMouseMode) == null);
+}
+
+test "enableDetectedFeatures restores SGR after disabling pixels on an active mouse" {
+    var term = Terminal.init(.{});
+    term.state.mouse = true;
+    term.state.mouse_movement = true;
+    term.state.mouse_was_enabled = true;
+    term.state.pixel_mouse = true;
+    term.caps.sgr_pixels = false;
+    var writer = TestWriter.init(testing.allocator);
+    defer writer.deinit();
+
+    try term.enableDetectedFeatures(&writer, false);
+
+    const output = writer.getWritten();
+    const idx_disable_pixels = std.mem.find(u8, output, ansi.ANSI.disableSGRPixelMouseMode).?;
+    const idx_enable_sgr = std.mem.findPos(u8, output, idx_disable_pixels, ansi.ANSI.enableSGRMouseMode).?;
+    const idx_pixel_fence = std.mem.findPos(u8, output, idx_enable_sgr, ansi.ANSI.decrqmSgrPixels).?;
+    try testing.expect(idx_disable_pixels < idx_enable_sgr);
+    try testing.expect(idx_enable_sgr < idx_pixel_fence);
+    try testing.expect(!term.state.pixel_mouse);
+    try testing.expect(term.state.mouse);
+}
+
 test "restoreTerminalModes - respects mouse movement setting" {
     var term = Terminal.init(.{});
     term.state.mouse = true;
     term.state.mouse_movement = false;
+    term.state.pixel_mouse = true;
 
     var writer = TestWriter.init(testing.allocator);
     defer writer.deinit();
@@ -1833,9 +2048,13 @@ test "restoreTerminalModes - respects mouse movement setting" {
     const idx_enable_mouse = std.mem.find(u8, output, ansi.ANSI.enableMouseTracking).?;
     const idx_enable_button = std.mem.find(u8, output, ansi.ANSI.enableButtonEventTracking).?;
     const idx_enable_sgr = std.mem.find(u8, output, ansi.ANSI.enableSGRMouseMode).?;
+    const idx_enable_pixels = std.mem.find(u8, output, ansi.ANSI.enableSGRPixelMouseMode).?;
+    const idx_pixel_fence = std.mem.findPos(u8, output, idx_enable_pixels, ansi.ANSI.decrqmSgrPixels).?;
     try testing.expect(idx_disable_any < idx_enable_mouse);
     try testing.expect(idx_enable_mouse < idx_enable_button);
     try testing.expect(idx_enable_button < idx_enable_sgr);
+    try testing.expect(idx_enable_sgr < idx_enable_pixels);
+    try testing.expect(idx_enable_pixels < idx_pixel_fence);
     try testing.expect(std.mem.find(u8, output, ansi.ANSI.enableAnyEventTracking) == null);
 }
 
@@ -1851,10 +2070,12 @@ test "resetState - force-disables mouse when cleanup is pending and state drifte
     try term.resetState(&writer);
 
     const output = writer.getWritten();
+    const idx_disable_pixels = std.mem.find(u8, output, ansi.ANSI.disableSGRPixelMouseMode).?;
     const idx_disable_any = std.mem.find(u8, output, ansi.ANSI.disableAnyEventTracking).?;
     const idx_disable_button = std.mem.find(u8, output, ansi.ANSI.disableButtonEventTracking).?;
     const idx_disable_mouse = std.mem.find(u8, output, ansi.ANSI.disableMouseTracking).?;
     const idx_disable_sgr = std.mem.find(u8, output, ansi.ANSI.disableSGRMouseMode).?;
+    try testing.expect(idx_disable_pixels < idx_disable_any);
     try testing.expect(idx_disable_any < idx_disable_button);
     try testing.expect(idx_disable_button < idx_disable_mouse);
     try testing.expect(idx_disable_mouse < idx_disable_sgr);
@@ -1874,4 +2095,5 @@ test "resetState - skips mouse disable when mouse was never enabled" {
     try testing.expect(std.mem.find(u8, output, ansi.ANSI.disableButtonEventTracking) == null);
     try testing.expect(std.mem.find(u8, output, ansi.ANSI.disableMouseTracking) == null);
     try testing.expect(std.mem.find(u8, output, ansi.ANSI.disableSGRMouseMode) == null);
+    try testing.expect(std.mem.find(u8, output, ansi.ANSI.disableSGRPixelMouseMode) == null);
 }

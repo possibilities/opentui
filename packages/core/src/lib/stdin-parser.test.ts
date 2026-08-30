@@ -672,6 +672,80 @@ describe("StdinParser", () => {
         p.destroy()
       }
     })
+
+    test("pixel mode marks only SGR reports parsed after the capability transition", () => {
+      const p = createParser()
+      try {
+        p.push(Buffer.from("\x1b[<35;20;10M"))
+        p.updateProtocolContext({ pixelMouseEnabled: true })
+        p.push(Buffer.from("\x1b[<35;960;540M"))
+        const events: StdinEvent[] = []
+        p.drain((event) => events.push(event))
+
+        expect(events).toHaveLength(2)
+        expect(events[0]?.type).toBe("mouse")
+        expect(events[1]?.type).toBe("mouse")
+        if (events[0]?.type !== "mouse" || events[1]?.type !== "mouse") return
+        expect(events[0].event).toMatchObject({ x: 19, y: 9 })
+        expect(events[0].event.pixelX).toBeUndefined()
+        expect(events[0].event.pixelY).toBeUndefined()
+        expect(events[1].event).toMatchObject({ x: 960, y: 540, pixelX: 960, pixelY: 540 })
+      } finally {
+        p.destroy()
+      }
+    })
+
+    test("DECRPM fence changes SGR units before a later report in the same push", () => {
+      const p = createParser({
+        protocolContext: {
+          privateCapabilityRepliesActive: true,
+          pixelMouseFenceTarget: true,
+        },
+      })
+      try {
+        p.push(Buffer.from("\x1b[?1016;1$y\x1b[<35;960;540M"))
+        const events: StdinEvent[] = []
+        p.drain((event) => events.push(event))
+
+        expect(events).toHaveLength(2)
+        expect(events[0]).toEqual({ type: "response", protocol: "csi", sequence: "\x1b[?1016;1$y" })
+        expect(events[1]?.type).toBe("mouse")
+        if (events[1]?.type !== "mouse") return
+        expect(events[1].event).toMatchObject({ x: 960, y: 540, pixelX: 960, pixelY: 540 })
+      } finally {
+        p.destroy()
+      }
+    })
+
+    test("pixel mode never annotates legacy X10 reports", () => {
+      const p = createParser({ protocolContext: { pixelMouseEnabled: true } })
+      try {
+        p.push(Uint8Array.from(x10bytes(0, 10, 5)))
+        const events: StdinEvent[] = []
+        p.drain((event) => events.push(event))
+        expect(events[0]?.type).toBe("mouse")
+        if (events[0]?.type !== "mouse") return
+        expect(events[0].event.pixelX).toBeUndefined()
+        expect(events[0].event.pixelY).toBeUndefined()
+      } finally {
+        p.destroy()
+      }
+    })
+
+    test("pixel mode accepts signed and beyond-grid device coordinates without an origin adjustment", () => {
+      const p = createParser({ protocolContext: { pixelMouseEnabled: true } })
+      try {
+        p.push(Buffer.from("\x1b[<35;-3;40M\x1b[<35;812;900M"))
+        const events: StdinEvent[] = []
+        p.drain((event) => events.push(event))
+        expect(events).toHaveLength(2)
+        if (events[0]?.type !== "mouse" || events[1]?.type !== "mouse") return
+        expect(events[0].event).toMatchObject({ pixelX: -3, pixelY: 40 })
+        expect(events[1].event).toMatchObject({ pixelX: 812, pixelY: 900 })
+      } finally {
+        p.destroy()
+      }
+    })
   })
 
   describe("mouse: X10 protocol", () => {

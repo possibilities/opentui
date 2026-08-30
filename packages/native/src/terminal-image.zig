@@ -1,7 +1,41 @@
 const std = @import("std");
+const kitty_shared_memory = @import("kitty-shared-memory.zig");
 const native_image = @import("image.zig");
 
 pub const KittyPixelFormat = enum { auto, rgb, rgba };
+
+/// Try the local-only Kitty shared-memory medium for a raw pixel image. Setup
+/// failures produce no terminal bytes and return false so callers can use the
+/// direct medium. A terminal-writer failure unlinks the object and propagates.
+pub fn tryWriteKittyTransmitSharedMemory(
+    writer: anytype,
+    image: *native_image.Image,
+    id: u32,
+    ring: *kitty_shared_memory.Ring,
+) !bool {
+    // Retained PNGs already have a compact direct representation. The hot Live
+    // View path is pixel-backed and avoids both RGBA-to-RGB repacking and Base64.
+    if (image.encoded_png != null) return false;
+
+    const pixel_count = std.math.mul(usize, image.width(), image.height()) catch return false;
+    const rgba_len = std.math.mul(usize, pixel_count, 4) catch return false;
+    if (rgba_len == 0) return false;
+    const pixels = image.ensurePixels() catch return false;
+    if (pixels.len < rgba_len) return false;
+
+    var object = ring.create(pixels[0..rgba_len]) orelse return false;
+    errdefer object.unlink();
+    try kitty_shared_memory.writeCommand(writer, &object, .{
+        .action = .transmit,
+        .format = 32,
+        .width = image.width(),
+        .height = image.height(),
+        .size = rgba_len,
+        .id = id,
+        .quiet = true,
+    });
+    return true;
+}
 
 pub fn writeKittyTransmit(writer: anytype, image: *native_image.Image, id: u32, tmux: bool) !void {
     return writeKittyTransmitFormat(writer, image, id, tmux, .auto);
